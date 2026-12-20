@@ -317,6 +317,8 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     public synchronized void cancelUpgrade() {
         otaFile = null;
         downloadConfirmed = false;
+        stopTransferTimer();
+        percentComplete = 0;
 
         ZigBeeOtaServerStatus localStatus = status;
         status = ZigBeeOtaServerStatus.OTA_UNINITIALISED;
@@ -382,6 +384,8 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     public synchronized void setFirmwareWithoutNotify(ZigBeeOtaFile otaFile) {
         logger.debug("{}: OTA Server file set: {}", cluster.getZigBeeAddress(), otaFile);
         downloadConfirmed = false;
+        stopTransferTimer();
+        percentComplete = 0;
         updateStatus(ZigBeeOtaServerStatus.OTA_WAITING);
         this.otaFile = otaFile;
     }
@@ -878,7 +882,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
      * @param command the received {@link ImageBlockCommand}
      * @return true if the handler has, or will send a response to this command
      */
-    private boolean handleImageBlockCommand(ImageBlockCommand command) {
+    private synchronized boolean handleImageBlockCommand(ImageBlockCommand command) {
         // Ignore the request if we're not in the correct state
         if (status != ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS) {
             logger.debug("{} OTA Error: Invalid server state {} when handling ImageBlockCommand.",
@@ -1012,9 +1016,15 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     private class OtaTransferTimer implements Runnable {
         @Override
         public void run() {
-            logger.debug("{}: OTA Error: Timeout - aborting transfer.", cluster.getZigBeeAddress());
+            synchronized (ZclOtaUpgradeServer.this) {
+                // The transfer may have ended, or been replaced, while the timer was expiring
+                if (status != ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS) {
+                    return;
+                }
+                logger.debug("{}: OTA Error: Timeout - aborting transfer.", cluster.getZigBeeAddress());
 
-            updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+                updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+            }
         }
     }
 

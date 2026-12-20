@@ -752,9 +752,32 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                 return true;
             }
 
-            logger.debug("{}: OTA Server listeners set file: {}", cluster.getZigBeeAddress(), otaFile);
-            otaFile = newOtaFile;
-            updateStatus(ZigBeeOtaServerStatus.OTA_WAITING);
+            synchronized (this) {
+                // A file that was set while waiting for the listeners must not be replaced
+                if (otaFile == null) {
+                    logger.debug("{}: OTA Server listeners set file: {}", cluster.getZigBeeAddress(), newOtaFile);
+                    otaFile = newOtaFile;
+                    updateStatus(ZigBeeOtaServerStatus.OTA_WAITING);
+                }
+            }
+        }
+
+        return sendNextImageResponse(command);
+    }
+
+    /**
+     * Responds to a {@link QueryNextImageCommand} with the current file, and starts the transfer if the client can use
+     * this file.
+     *
+     * @param command the received {@link QueryNextImageCommand}
+     * @return true if the handler has, or will send a response to this command
+     */
+    private synchronized boolean sendNextImageResponse(QueryNextImageCommand command) {
+        if (otaFile == null) {
+            logger.debug("{} OTA Server: Upgrade cancelled when handling QueryNextImageCommand.",
+                    cluster.getZigBeeAddress());
+            sendNoImageAvailableResponse(command);
+            return true;
         }
 
         // Ignore the request if we're not in the correct state
@@ -810,14 +833,15 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         }
         startTransferTimer();
 
+        // The client may request the first block as soon as it receives the response
+        updateStatus(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS);
+
         cluster.sendResponse(command, new QueryNextImageResponse(
                 ZclStatus.SUCCESS,
                 otaFile.getManufacturerCode(),
                 otaFile.getImageType(),
                 otaFile.getFileVersion(),
                 otaFile.getImageSize()));
-
-        updateStatus(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS);
 
         return true;
     }

@@ -62,6 +62,7 @@ import com.zsmartsystems.zigbee.zcl.clusters.general.ReadAttributesResponse;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.ImageBlockCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.ImageBlockResponse;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.ImageNotifyCommand;
+import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.ImagePageCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.QueryNextImageCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.QueryNextImageResponse;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.UpgradeEndCommand;
@@ -689,6 +690,93 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
         await().atMost(1, SECONDS).until(() -> Collections.frequency(otaStatusCapture,
                 ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS) == 2);
         assertEquals(1, Collections.frequency(otaStatusCapture, ZigBeeOtaServerStatus.OTA_STARTED));
+    }
+
+    @Test
+    public void imageRequestedBeforeEndOfQuery() throws Exception {
+        // The client requests the image as soon as it receives the response, before the server has handled the query
+        for (ZclOtaUpgradeCommand request : new ZclOtaUpgradeCommand[] {
+                new ImageBlockCommand(0, 123, 987, 42, 0, 50, null, null),
+                new ImagePageCommand(0, 123, 987, 42, 0, 50, 40, 1, null) }) {
+            ZclOtaUpgradeCluster cluster = mockCluster();
+            ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
+            runDuringQueryResponse(cluster, () -> server.commandReceived(request));
+            startTransfer(server, cluster, 123);
+
+            Mockito.verify(cluster, timeout(1000)).sendResponse(ArgumentMatchers.same(request),
+                    ArgumentMatchers.any(ImageBlockResponse.class));
+            Mockito.verify(cluster, never()).sendDefaultResponse(ArgumentMatchers.any(), ArgumentMatchers.any());
+        }
+    }
+
+    @Test
+    public void cancelWhileHandlingQuery() throws Exception {
+        // The upgrade is cancelled once the server has decided to offer the file
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
+        server.appStartup(cluster);
+        server.setFirmware(mockOtaFile(123, 42));
+        Thread cancel = runDuringQueryResponse(cluster, () -> server.cancelUpgrade());
+        server.commandReceived(new QueryNextImageCommand(0, 123, 987, 41, 0));
+        cancel.join();
+        assertEquals(ZigBeeOtaServerStatus.OTA_CANCELLED, server.getServerStatus());
+        assertNull(getTransferTimer(server));
+
+        // The upgrade is cancelled before that, once the server has checked that it has a file
+        server.setFirmware(mockOtaFile(123, 42));
+        QueryNextImageCommand query = new QueryNextImageCommand(0, 123, 987, 41, 0);
+        Thread queryThread = new Thread(() -> server.commandReceived(query));
+        synchronized (server) {
+            queryThread.start();
+            await().atMost(1, SECONDS).until(() -> queryThread.getState() == Thread.State.BLOCKED);
+            server.cancelUpgrade();
+        }
+        queryThread.join();
+        assertEquals(ZigBeeOtaServerStatus.OTA_CANCELLED, server.getServerStatus());
+        ArgumentCaptor<QueryNextImageResponse> captor = ArgumentCaptor.forClass(QueryNextImageResponse.class);
+        Mockito.verify(cluster).sendResponse(ArgumentMatchers.same(query), captor.capture());
+        assertEquals(ZclStatus.NO_IMAGE_AVAILABLE, captor.getValue().getStatus());
+    }
+
+    @Test
+    public void firmwareSetWhileWaitingForListeners() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
+        server.appStartup(cluster);
+
+        // Another file is set before the listener returns its own. The server must not be locked in the meantime.
+        ZigBeeOtaFile listenerFile = mockOtaFile(123, 42);
+        ZigBeeOtaFile userFile = mockOtaFile(123, 43);
+        ZigBeeOtaStatusCallback listener = Mockito.mock(ZigBeeOtaStatusCallback.class);
+        Mockito.when(listener.otaIncomingRequest(ArgumentMatchers.any())).thenAnswer(invocation -> {
+            server.setFirmware(userFile);
+            return listenerFile;
+        });
+        server.addListener(listener);
+        server.commandReceived(new QueryNextImageCommand(0, 123, 987, 41, 0));
+
+        ArgumentCaptor<QueryNextImageResponse> captor = ArgumentCaptor.forClass(QueryNextImageResponse.class);
+        Mockito.verify(cluster).sendResponse(ArgumentMatchers.any(QueryNextImageCommand.class), captor.capture());
+        assertEquals(ZclStatus.SUCCESS, captor.getValue().getStatus());
+        assertEquals(Integer.valueOf(43), captor.getValue().getFileVersion());
+        assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS, server.getServerStatus());
+    }
+
+    /**
+     * Runs a task in another thread when the server sends its {@link QueryNextImageResponse}. The response is delayed
+     * until the end of the task if this is possible.
+     */
+    private Thread runDuringQueryResponse(ZclOtaUpgradeCluster cluster, Runnable task) {
+        Thread thread = new Thread(task);
+        Mockito.when(cluster.sendResponse(ArgumentMatchers.any(QueryNextImageCommand.class),
+                ArgumentMatchers.any(QueryNextImageResponse.class))).thenAnswer(invocation -> {
+                    if (thread.getState() == Thread.State.NEW) {
+                        thread.start();
+                        thread.join(200);
+                    }
+                    return null;
+                });
+        return thread;
     }
 
     private ZclOtaUpgradeCluster mockCluster() throws Exception {

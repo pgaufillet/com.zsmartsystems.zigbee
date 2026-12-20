@@ -390,12 +390,16 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
             return;
         }
 
-        cluster.sendCommand(new ImageNotifyCommand(
+        ImageNotifyCommand command = new ImageNotifyCommand(
                 0,
                 queryJitter,
                 otaFile.getManufacturerCode(),
                 otaFile.getImageType(),
-                otaFile.getFileVersion()));
+                otaFile.getFileVersion());
+        // The client answers with a QueryNextImageCommand that has its own transaction ID. Waiting for a default response
+        // would block the queue, and delay the response to this QueryNextImageCommand, until the transaction times out
+        command.setDisableDefaultResponse(true);
+        cluster.sendCommand(command);
     }
 
     /**
@@ -472,12 +476,19 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                 try {
                     Integer statusValue = (Integer) cluster.getAttribute(ZclOtaUpgradeCluster.ATTR_IMAGEUPGRADESTATUS)
                             .readValue(0);
-                    if (statusValue == null) {
+                    ImageUpgradeStatus status;
+                    if (statusValue != null) {
+                        status = ImageUpgradeStatus.getStatus(statusValue);
+                    } else if (command != null && command.getStatus() == ZclStatus.SUCCESS) {
+                        // The client can't provide its status, but it has just reported a verified download
+                        logger.debug("{}: No remote transfer status - using the UpgradeEnd request.",
+                                cluster.getZigBeeAddress());
+                        status = ImageUpgradeStatus.DOWNLOAD_COMPLETE;
+                    } else {
                         // Failed to get the client status
                         updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
                         return;
                     }
-                    ImageUpgradeStatus status = ImageUpgradeStatus.getStatus(statusValue);
                     if (status != ImageUpgradeStatus.DOWNLOAD_COMPLETE
                             && status != ImageUpgradeStatus.WAITING_TO_UPGRADE && status != ImageUpgradeStatus.NORMAL) {
                         // Client is not in correct state to end upgrade
@@ -744,7 +755,9 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         }
 
         // Ignore the request if we're not in the correct state
-        if (status != ZigBeeOtaServerStatus.OTA_WAITING) {
+        // A client that restarts an interrupted transfer sends a new request while the transfer is still in progress
+        boolean restart = status == ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS;
+        if (status != ZigBeeOtaServerStatus.OTA_WAITING && !restart) {
             logger.debug("{} OTA Error: Invalid server state {} when handling QueryNextImageCommand.",
                     cluster.getZigBeeAddress(), status);
             cluster.sendDefaultResponse(command, ZclStatus.UNKNOWN);
@@ -787,7 +800,9 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         }
 
         // Update the state as we're starting
-        updateStatus(ZigBeeOtaServerStatus.OTA_STARTED);
+        if (!restart) {
+            updateStatus(ZigBeeOtaServerStatus.OTA_STARTED);
+        }
         startTransferTimer();
 
         cluster.sendResponse(command, new QueryNextImageResponse(
@@ -927,6 +942,12 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                 && status != ZigBeeOtaServerStatus.OTA_TRANSFER_COMPLETE) {
             logger.debug("{} OTA Error: Invalid server state {} when handling UpgradeEndCommand.",
                     cluster.getZigBeeAddress(), status);
+
+            // Never ask a client to apply an image that it has rejected
+            if (command.getStatus() != ZclStatus.SUCCESS) {
+                cluster.sendDefaultResponse(command, ZclStatus.SUCCESS);
+                return true;
+            }
 
             UpgradeEndResponse upgradeEndResponse = new UpgradeEndResponse(command.getManufacturerCode(),
                     command.getImageType(), command.getFileVersion(), 0, 0);

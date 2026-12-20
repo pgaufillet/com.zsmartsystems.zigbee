@@ -45,6 +45,7 @@ import com.zsmartsystems.zigbee.transport.ZigBeeTransportTransmit;
 public class ApsDataEntity {
     private static final long DUPLICATE_TIME_WINDOW = 15000;
 
+    private static final int UNFRAGMENTED_LENGTH = 82;
     private static final int FRAGMENTATION_LENGTH = 78;
     private static final int FRAGMENTATION_WINDOW = 1;
 
@@ -77,6 +78,12 @@ public class ApsDataEntity {
      * The maximum number of outstanding fragment allowed to be sent without acknowledgement
      */
     private int fragmentationWindow = FRAGMENTATION_WINDOW;
+
+    /**
+     * The maximum length of data sent without fragmentation. This is larger than the length of a fragment, as the APS
+     * header of a fragment is extended.
+     */
+    private int unfragmentedLength = UNFRAGMENTED_LENGTH;
 
     /**
      * The maximum length of data sent in each fragment
@@ -119,12 +126,14 @@ public class ApsDataEntity {
     }
 
     /**
-     * Sets the length of a fragment - ie the maximum number of bytes in a fragment.
+     * Sets the length of a fragment - ie the maximum number of bytes in a fragment. All frames that are longer than
+     * this are then fragmented, while by default an unfragmented frame can be slightly longer than a fragment.
      *
      * @param fragmentationLength the maximum number of bytes in a fragment
      */
     public void setFragmentationLength(int fragmentationLength) {
         this.fragmentationLength = fragmentationLength;
+        this.unfragmentedLength = fragmentationLength;
     }
 
     /**
@@ -164,7 +173,7 @@ public class ApsDataEntity {
 
         // Check that we have fragmentation enabled and that this frame requires fragmenting
         // TODO: Don't fragment unicast or broadcast
-        if (apsFrame.getPayload().length <= fragmentationLength || fragmentationWindow == 0) {
+        if (apsFrame.getPayload().length <= unfragmentedLength || fragmentationWindow == 0) {
             transport.sendCommand(msgTag, apsFrame);
             return true;
         }

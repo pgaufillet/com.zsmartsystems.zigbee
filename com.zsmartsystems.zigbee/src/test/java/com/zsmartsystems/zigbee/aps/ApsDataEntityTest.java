@@ -83,6 +83,48 @@ public class ApsDataEntityTest {
     }
 
     @Test
+    public void sendLongestUnfragmentedFrame() {
+        ZigBeeTransportTransmit transport = Mockito.mock(ZigBeeTransportTransmit.class);
+        ApsDataEntity aps = new ApsDataEntity(transport);
+
+        ZigBeeApsFrame apsFrame = new ZigBeeApsFrame();
+        apsFrame.setApsCounter(1);
+        apsFrame.setAckRequest(true);
+        apsFrame.setPayload(createData(0, 82));
+
+        aps.send(0, apsFrame);
+
+        // The frame is sent as is, and not as a fragment
+        Mockito.verify(transport, Mockito.times(1)).sendCommand(0, apsFrame);
+        Mockito.verifyNoMoreInteractions(transport);
+        assertTrue(aps.receiveCommandState(0, ZigBeeTransportProgressState.RX_ACK));
+    }
+
+    @Test
+    public void sendDefaultFragments() {
+        ZigBeeTransportTransmit transport = Mockito.mock(ZigBeeTransportTransmit.class);
+        ApsDataEntity aps = new ApsDataEntity(transport);
+
+        ArgumentCaptor<ZigBeeApsFrame> mockedFrameCaptor = ArgumentCaptor.forClass(ZigBeeApsFrame.class);
+        Mockito.doNothing().when(transport).sendCommand(ArgumentMatchers.anyInt(), mockedFrameCaptor.capture());
+
+        ZigBeeApsFrame apsFrame = new ZigBeeApsFrame();
+        apsFrame.setApsCounter(1);
+        apsFrame.setAckRequest(true);
+        apsFrame.setPayload(createData(0, 83));
+
+        aps.send(0, apsFrame);
+        assertFalse(aps.receiveCommandState(0, ZigBeeTransportProgressState.RX_ACK));
+
+        // A fragment must leave room for the extended header
+        assertEquals(2, mockedFrameCaptor.getAllValues().size());
+        assertTrue(mockedFrameCaptor.getAllValues().get(0) instanceof ZigBeeApsFrameFragment);
+        assertTrue(mockedFrameCaptor.getAllValues().get(1) instanceof ZigBeeApsFrameFragment);
+        assertEquals(78, mockedFrameCaptor.getAllValues().get(0).getPayload().length);
+        assertEquals(5, mockedFrameCaptor.getAllValues().get(1).getPayload().length);
+    }
+
+    @Test
     public void sendFragments() {
         ZigBeeTransportTransmit transport = Mockito.mock(ZigBeeTransportTransmit.class);
         ApsDataEntity aps = new ApsDataEntity(transport);

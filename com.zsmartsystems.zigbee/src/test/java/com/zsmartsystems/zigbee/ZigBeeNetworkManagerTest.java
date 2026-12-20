@@ -41,6 +41,7 @@ import com.zsmartsystems.zigbee.ZigBeeNode.ZigBeeNodeState;
 import com.zsmartsystems.zigbee.app.ZigBeeNetworkExtension;
 import com.zsmartsystems.zigbee.app.otaserver.ZigBeeOtaUpgradeExtension;
 import com.zsmartsystems.zigbee.aps.ZigBeeApsFrame;
+import com.zsmartsystems.zigbee.aps.ZigBeeApsFrameFragment;
 import com.zsmartsystems.zigbee.database.ZigBeeNetworkDataStore;
 import com.zsmartsystems.zigbee.database.ZigBeeNetworkDatabaseManager;
 import com.zsmartsystems.zigbee.groups.ZigBeeGroup;
@@ -55,6 +56,7 @@ import com.zsmartsystems.zigbee.zcl.ZclCommand;
 import com.zsmartsystems.zigbee.zcl.ZclFieldSerializer;
 import com.zsmartsystems.zigbee.zcl.ZclFrameType;
 import com.zsmartsystems.zigbee.zcl.ZclHeader;
+import com.zsmartsystems.zigbee.zcl.ZclStatus;
 import com.zsmartsystems.zigbee.zcl.clusters.ZclBasicCluster;
 import com.zsmartsystems.zigbee.zcl.clusters.ZclColorControlCluster;
 import com.zsmartsystems.zigbee.zcl.clusters.ZclDemandResponseAndLoadControlCluster;
@@ -71,6 +73,8 @@ import com.zsmartsystems.zigbee.zcl.clusters.ZclThermostatCluster;
 import com.zsmartsystems.zigbee.zcl.clusters.general.ReadAttributesCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.onoff.OffCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.onoff.OnCommand;
+import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.ImageBlockResponse;
+import com.zsmartsystems.zigbee.zcl.field.ByteArray;
 import com.zsmartsystems.zigbee.zcl.protocol.ZclCommandDirection;
 import com.zsmartsystems.zigbee.zdo.command.ManagementPermitJoiningRequest;
 import com.zsmartsystems.zigbee.zdo.field.NodeDescriptor;
@@ -332,6 +336,27 @@ public class ZigBeeNetworkManagerTest
         assertEquals(0x109, apsFrame.getProfile());
         assertEquals(6, apsFrame.getCluster());
         assertEquals(56, apsFrame.getDestinationEndpoint());
+    }
+
+    @Test
+    public void testSendCommandAvoidFragmentation() throws Exception {
+        TestUtilities.outputTestHeader();
+        ZigBeeNetworkManager networkManager = mockZigBeeNetworkManager();
+        networkManager.setSerializer(DefaultSerializer.class, DefaultDeserializer.class);
+
+        ImageBlockResponse cmd = new ImageBlockResponse(ZclStatus.SUCCESS, 123, 987, 42, 0,
+                new ByteArray(new byte[64]));
+        cmd.setDestinationAddress(new ZigBeeEndpointAddress(1234, 56));
+        cmd.setTransactionId(22);
+        assertTrue(networkManager.sendCommand(cmd));
+        assertTrue(mockedApsFrameListener.getValue() instanceof ZigBeeApsFrameFragment);
+
+        cmd.setTransactionId(23);
+        cmd.setAvoidFragmentation(true);
+        assertTrue(networkManager.sendCommand(cmd));
+        assertEquals(2, mockedApsFrameListener.getAllValues().size());
+        assertFalse(mockedApsFrameListener.getValue() instanceof ZigBeeApsFrameFragment);
+        assertEquals(81, mockedApsFrameListener.getValue().getPayload().length);
     }
 
     @Test

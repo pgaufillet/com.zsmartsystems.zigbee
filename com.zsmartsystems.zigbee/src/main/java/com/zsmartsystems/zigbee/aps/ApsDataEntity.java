@@ -80,8 +80,8 @@ public class ApsDataEntity {
     private int fragmentationWindow = FRAGMENTATION_WINDOW;
 
     /**
-     * The maximum length of data sent without fragmentation. This is larger than the length of a fragment, as the APS
-     * header of a fragment is extended.
+     * The maximum length of data sent without fragmentation if the frame asks to avoid it. This is larger than the
+     * length of a fragment, as the APS header of a fragment is extended.
      */
     private int unfragmentedLength = UNFRAGMENTED_LENGTH;
 
@@ -127,7 +127,7 @@ public class ApsDataEntity {
 
     /**
      * Sets the length of a fragment - ie the maximum number of bytes in a fragment. All frames that are longer than
-     * this are then fragmented, while by default an unfragmented frame can be slightly longer than a fragment.
+     * this are then fragmented, including those that ask to avoid it.
      *
      * @param fragmentationLength the maximum number of bytes in a fragment
      */
@@ -173,7 +173,8 @@ public class ApsDataEntity {
 
         // Check that we have fragmentation enabled and that this frame requires fragmenting
         // TODO: Don't fragment unicast or broadcast
-        if (apsFrame.getPayload().length <= unfragmentedLength || fragmentationWindow == 0) {
+        int maximumLength = apsFrame.getAvoidFragmentation() ? unfragmentedLength : fragmentationLength;
+        if (apsFrame.getPayload().length <= maximumLength || fragmentationWindow == 0) {
             transport.sendCommand(msgTag, apsFrame);
             return true;
         }

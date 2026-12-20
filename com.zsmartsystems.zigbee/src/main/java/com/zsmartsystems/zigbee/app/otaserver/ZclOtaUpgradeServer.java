@@ -648,6 +648,8 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                 otaFile.getFileVersion(),
                 fileOffset,
                 imageData);
+        // Some clients don't accept a block that is sent in fragments
+        response.setAvoidFragmentation(true);
 
         if (command == null) {
             response.setDisableDefaultResponse(true);

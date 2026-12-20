@@ -841,6 +841,7 @@ public class ZigBeeNetworkManager implements ZigBeeTransportReceive {
         apsFrame.setApsCounter(apsCounter.getAndIncrement() & 0xff);
         apsFrame.setSecurityEnabled(command.getApsSecurity());
         apsFrame.setAckRequest(command.isAckRequest());
+        apsFrame.setAvoidFragmentation(command.isAvoidFragmentation());
 
         // TODO: Set the source address correctly?
         apsFrame.setSourceAddress(localNwkAddress);

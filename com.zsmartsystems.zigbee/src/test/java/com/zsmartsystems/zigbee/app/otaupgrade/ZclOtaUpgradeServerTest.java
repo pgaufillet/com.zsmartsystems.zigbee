@@ -66,6 +66,7 @@ import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.QueryNextImageCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.QueryNextImageResponse;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.UpgradeEndCommand;
 import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.UpgradeEndResponse;
+import com.zsmartsystems.zigbee.zcl.clusters.otaupgrade.ZclOtaUpgradeCommand;
 import com.zsmartsystems.zigbee.zcl.field.ByteArray;
 import com.zsmartsystems.zigbee.zcl.field.ReadAttributeStatusRecord;
 import com.zsmartsystems.zigbee.zdo.field.NodeDescriptor;
@@ -641,6 +642,20 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
         ArgumentCaptor<ImageBlockResponse> captor = ArgumentCaptor.forClass(ImageBlockResponse.class);
         Mockito.verify(cluster).sendResponse(ArgumentMatchers.same(command), captor.capture());
         return captor.getValue().getImageData().size();
+    }
+
+    @Test
+    public void onlyImageBlocksAvoidFragmentation() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        ZclOtaUpgradeServer server = startTransfer(cluster);
+        server.commandReceived(new ImageBlockCommand(0, 123, 987, 42, 0, 50, null, null));
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42));
+
+        ArgumentCaptor<ZclOtaUpgradeCommand> captor = ArgumentCaptor.forClass(ZclOtaUpgradeCommand.class);
+        Mockito.verify(cluster, timeout(1000).times(3)).sendResponse(ArgumentMatchers.any(), captor.capture());
+        for (ZclOtaUpgradeCommand response : captor.getAllValues()) {
+            assertEquals(response instanceof ImageBlockResponse, response.isAvoidFragmentation());
+        }
     }
 
     @Test

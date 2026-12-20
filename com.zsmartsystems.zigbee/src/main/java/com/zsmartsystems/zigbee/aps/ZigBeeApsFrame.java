@@ -85,6 +85,11 @@ public class ZigBeeApsFrame {
     private boolean ackRequest;
 
     /**
+     * Set to true if the frame should only be fragmented when it doesn't fit in a single frame.
+     */
+    private boolean avoidFragmentation;
+
+    /**
      * The destination endpoint field is 8-bits in length and specifies the endpoint of the final recipient of the
      * frame. This field shall be included in the frame only if the delivery mode sub-field of the frame control field
      * is set to 0b00 (normal unicast delivery), 0b01 (indirect delivery where the indirect address mode sub-field of
@@ -334,6 +339,24 @@ public class ZigBeeApsFrame {
      */
     public void setAckRequest(boolean ackRequest) {
         this.ackRequest = ackRequest;
+    }
+
+    /**
+     * Gets the avoid fragmentation state
+     *
+     * @return true if the frame should only be fragmented when it doesn't fit in a single frame
+     */
+    public boolean getAvoidFragmentation() {
+        return avoidFragmentation;
+    }
+
+    /**
+     * Sets the avoid fragmentation state
+     *
+     * @param avoidFragmentation true if the frame should only be fragmented when it doesn't fit in a single frame
+     */
+    public void setAvoidFragmentation(boolean avoidFragmentation) {
+        this.avoidFragmentation = avoidFragmentation;
     }
 
     // public boolean isDiscoverRoute() {

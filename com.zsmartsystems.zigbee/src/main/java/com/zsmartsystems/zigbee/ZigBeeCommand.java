@@ -50,6 +50,11 @@ public class ZigBeeCommand {
     private boolean ackRequest = true;
 
     /**
+     * True if the command should not be fragmented as long as it fits in a single frame. Default is false.
+     */
+    private boolean avoidFragmentation = false;
+
+    /**
      * Gets destination address.
      *
      * @return the destination address.
@@ -137,6 +142,28 @@ public class ZigBeeCommand {
      */
     public void setAckRequest(boolean ackRequest) {
         this.ackRequest = ackRequest;
+    }
+
+    /**
+     * When set to true, the command is only fragmented if it doesn't fit in a single frame. Default is false.
+     *
+     * @return the avoidFragmentation flag - when set to true, the command is not fragmented unless this is required
+     */
+    public boolean isAvoidFragmentation() {
+        return avoidFragmentation;
+    }
+
+    /**
+     * When set to true, the command is only fragmented if it doesn't fit in a single frame. Default is false, and the
+     * command is then fragmented if it is longer than a fragment.
+     * <p>
+     * This should only be used for commands that some recipients don't accept in fragments, as the longest frames don't
+     * leave room for a source route.
+     *
+     * @param avoidFragmentation true if the command should not be fragmented as long as it fits in a single frame
+     */
+    public void setAvoidFragmentation(boolean avoidFragmentation) {
+        this.avoidFragmentation = avoidFragmentation;
     }
 
     /**

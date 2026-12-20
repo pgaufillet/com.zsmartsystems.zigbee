@@ -83,45 +83,46 @@ public class ApsDataEntityTest {
     }
 
     @Test
-    public void sendLongestUnfragmentedFrame() {
-        ZigBeeTransportTransmit transport = Mockito.mock(ZigBeeTransportTransmit.class);
-        ApsDataEntity aps = new ApsDataEntity(transport);
+    public void sendAvoidFragmentation() {
+        // By default, all frames that are longer than a fragment are fragmented
+        assertFalse(isFragmented(78, false, null));
+        assertTrue(isFragmented(79, false, null));
+        assertTrue(isFragmented(82, false, null));
 
-        ZigBeeApsFrame apsFrame = new ZigBeeApsFrame();
-        apsFrame.setApsCounter(1);
-        apsFrame.setAckRequest(true);
-        apsFrame.setPayload(createData(0, 82));
+        // A frame that is slightly longer is sent as is if it asks to avoid fragmentation
+        assertFalse(isFragmented(79, true, null));
+        assertFalse(isFragmented(82, true, null));
+        assertTrue(isFragmented(83, true, null));
 
-        aps.send(0, apsFrame);
-
-        // The frame is sent as is, and not as a fragment
-        Mockito.verify(transport, Mockito.times(1)).sendCommand(0, apsFrame);
-        Mockito.verifyNoMoreInteractions(transport);
-        assertTrue(aps.receiveCommandState(0, ZigBeeTransportProgressState.RX_ACK));
+        // The length set by the user applies to all frames
+        assertFalse(isFragmented(65, true, 65));
+        assertTrue(isFragmented(66, true, 65));
     }
 
-    @Test
-    public void sendDefaultFragments() {
+    private boolean isFragmented(int length, boolean avoidFragmentation, Integer fragmentationLength) {
         ZigBeeTransportTransmit transport = Mockito.mock(ZigBeeTransportTransmit.class);
         ApsDataEntity aps = new ApsDataEntity(transport);
-
-        ArgumentCaptor<ZigBeeApsFrame> mockedFrameCaptor = ArgumentCaptor.forClass(ZigBeeApsFrame.class);
-        Mockito.doNothing().when(transport).sendCommand(ArgumentMatchers.anyInt(), mockedFrameCaptor.capture());
+        if (fragmentationLength != null) {
+            aps.setFragmentationLength(fragmentationLength);
+        }
 
         ZigBeeApsFrame apsFrame = new ZigBeeApsFrame();
         apsFrame.setApsCounter(1);
         apsFrame.setAckRequest(true);
-        apsFrame.setPayload(createData(0, 83));
-
+        apsFrame.setAvoidFragmentation(avoidFragmentation);
+        apsFrame.setPayload(createData(0, length));
         aps.send(0, apsFrame);
-        assertFalse(aps.receiveCommandState(0, ZigBeeTransportProgressState.RX_ACK));
 
-        // A fragment must leave room for the extended header
-        assertEquals(2, mockedFrameCaptor.getAllValues().size());
-        assertTrue(mockedFrameCaptor.getAllValues().get(0) instanceof ZigBeeApsFrameFragment);
-        assertTrue(mockedFrameCaptor.getAllValues().get(1) instanceof ZigBeeApsFrameFragment);
-        assertEquals(78, mockedFrameCaptor.getAllValues().get(0).getPayload().length);
-        assertEquals(5, mockedFrameCaptor.getAllValues().get(1).getPayload().length);
+        ArgumentCaptor<ZigBeeApsFrame> captor = ArgumentCaptor.forClass(ZigBeeApsFrame.class);
+        Mockito.verify(transport, Mockito.times(1)).sendCommand(ArgumentMatchers.eq(0), captor.capture());
+        if (captor.getValue() == apsFrame) {
+            return false;
+        }
+
+        // The length of the fragments doesn't depend on the length of the unfragmented frames
+        assertTrue(captor.getValue() instanceof ZigBeeApsFrameFragment);
+        assertEquals(fragmentationLength == null ? 78 : fragmentationLength, captor.getValue().getPayload().length);
+        return true;
     }
 
     @Test

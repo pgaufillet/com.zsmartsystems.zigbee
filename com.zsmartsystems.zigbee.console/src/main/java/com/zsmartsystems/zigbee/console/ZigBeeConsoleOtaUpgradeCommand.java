@@ -12,8 +12,9 @@ import java.io.PrintStream;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Map;
-import java.util.TreeMap;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 import com.zsmartsystems.zigbee.ZigBeeEndpoint;
 import com.zsmartsystems.zigbee.ZigBeeNetworkManager;
@@ -101,13 +102,13 @@ public class ZigBeeConsoleOtaUpgradeCommand extends ZigBeeConsoleAbstractCommand
     }
 
     private void cmdNodeState(ZigBeeNetworkManager networkManager, String nodeString, PrintStream out) {
-        Map<Integer, ZigBeeEndpoint> applications = getApplications(networkManager, ZclOtaUpgradeCluster.CLUSTER_ID);
+        List<ZigBeeEndpoint> applications = getApplications(networkManager, ZclOtaUpgradeCluster.CLUSTER_ID);
 
         ZigBeeNode node = getNode(networkManager, nodeString);
 
         ZigBeeEndpoint endpoint = null;
         ZclOtaUpgradeServer server = null;
-        for (ZigBeeEndpoint applicationEndpoint : applications.values()) {
+        for (ZigBeeEndpoint applicationEndpoint : applications) {
             if (applicationEndpoint.getParentNode().equals(node)) {
                 endpoint = applicationEndpoint;
                 server = (ZclOtaUpgradeServer) endpoint.getApplication(ZclOtaUpgradeCluster.CLUSTER_ID);
@@ -123,14 +124,14 @@ public class ZigBeeConsoleOtaUpgradeCommand extends ZigBeeConsoleAbstractCommand
     }
 
     private void cmdDisplayAllNodes(ZigBeeNetworkManager networkManager, PrintStream out) {
-        Map<Integer, ZigBeeEndpoint> applications = getApplications(networkManager, ZclOtaUpgradeCluster.CLUSTER_ID);
+        List<ZigBeeEndpoint> applications = getApplications(networkManager, ZclOtaUpgradeCluster.CLUSTER_ID);
         if (applications.isEmpty()) {
             out.println("No OTA upgrade servers found.");
             return;
         }
 
         out.println("Address    IEEE Address      State                              %  Last Request");
-        for (ZigBeeEndpoint endpoint : applications.values()) {
+        for (ZigBeeEndpoint endpoint : applications) {
             ZclOtaUpgradeServer otaServer = (ZclOtaUpgradeServer) endpoint
                     .getApplication(ZclOtaUpgradeCluster.CLUSTER_ID);
             out.println(String.format("%-9s  %s  %-31s  %3s  %s", endpoint.getEndpointAddress(),
@@ -156,23 +157,24 @@ public class ZigBeeConsoleOtaUpgradeCommand extends ZigBeeConsoleAbstractCommand
         out.println("Firmware Version : " + fileVersionAsStr);
     }
 
-    private Map<Integer, ZigBeeEndpoint> getApplications(ZigBeeNetworkManager networkManager, int clusterId) {
-        Map<Integer, ZigBeeEndpoint> applications = new TreeMap<>();
+    private List<ZigBeeEndpoint> getApplications(ZigBeeNetworkManager networkManager, int clusterId) {
+        List<ZigBeeEndpoint> applications = new ArrayList<>();
 
         for (ZigBeeNode node : networkManager.getNodes()) {
             for (ZigBeeEndpoint endpoint : node.getEndpoints()) {
                 ZigBeeApplication application = endpoint.getApplication(clusterId);
                 if (application != null) {
-                    applications.put(endpoint.getEndpointId(), endpoint);
+                    applications.add(endpoint);
                 }
             }
         }
+        applications.sort(Comparator.comparing(ZigBeeEndpoint::getEndpointAddress));
 
         return applications;
     }
 
     private void cmdDisplayFileInfo(String filename, PrintStream out) {
-        Path file = FileSystems.getDefault().getPath("./", filename);
+        Path file = FileSystems.getDefault().getPath(filename);
         byte[] fileData;
         try {
             fileData = Files.readAllBytes(file);
@@ -194,7 +196,10 @@ public class ZigBeeConsoleOtaUpgradeCommand extends ZigBeeConsoleAbstractCommand
             throw new IllegalArgumentException("OTA Server not supported by " + endpoint.getEndpointAddress() + "");
         }
 
-        cluster.sendCommand(new ImageNotifyCommand(0, 0, 0, 0, 0));
+        ImageNotifyCommand command = new ImageNotifyCommand(0, 0, 0, 0, 0);
+        // Waiting for a default response would delay the response to the QueryNextImageCommand that the client sends
+        command.setDisableDefaultResponse(true);
+        cluster.sendCommand(command);
 
         out.println("OTA notify sent to " + endpoint.getEndpointAddress() + "");
     }
@@ -208,7 +213,7 @@ public class ZigBeeConsoleOtaUpgradeCommand extends ZigBeeConsoleAbstractCommand
             throw new IllegalArgumentException("OTA Server not supported by " + endpoint.getEndpointAddress() + "");
         }
 
-        Path file = FileSystems.getDefault().getPath("./", filename);
+        Path file = FileSystems.getDefault().getPath(filename);
         byte[] fileData;
         try {
             fileData = Files.readAllBytes(file);

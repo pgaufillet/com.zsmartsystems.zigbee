@@ -311,8 +311,8 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     }
 
     /**
-     * Cancels any upgrade transfers that are in progress and removes the current file. If a transfer is currently in
-     * progress, then the listeners are notified.
+     * Cancels any upgrade that is waiting for the client, or in progress, and removes the current file. If there was an
+     * upgrade to cancel, then the listeners are notified.
      */
     public synchronized void cancelUpgrade() {
         otaFile = null;
@@ -323,7 +323,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         ZigBeeOtaServerStatus localStatus = status;
         status = ZigBeeOtaServerStatus.OTA_UNINITIALISED;
 
-        if (localStatus != ZigBeeOtaServerStatus.OTA_WAITING && localStatus != ZigBeeOtaServerStatus.OTA_UNINITIALISED
+        if (localStatus != ZigBeeOtaServerStatus.OTA_UNINITIALISED && localStatus != ZigBeeOtaServerStatus.OTA_CANCELLED
                 && localStatus != ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE) {
             updateStatus(ZigBeeOtaServerStatus.OTA_CANCELLED);
         }

@@ -526,6 +526,25 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
     }
 
     @Test
+    public void cancelWhileWaitingNotifiesListeners() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        otaStatusCapture = Collections.synchronizedList(new ArrayList<ZigBeeOtaServerStatus>());
+        ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
+        server.appStartup(cluster);
+        server.addListener(this);
+        server.setFirmware(mockOtaFile(123, 42));
+        assertEquals(ZigBeeOtaServerStatus.OTA_WAITING, server.getServerStatus());
+
+        server.cancelUpgrade();
+        await().atMost(1, SECONDS).until(() -> otaStatusCapture.contains(ZigBeeOtaServerStatus.OTA_CANCELLED));
+
+        // There is nothing left to cancel. Listeners may cancel the upgrade again when they are notified.
+        server.cancelUpgrade();
+        await().during(200, TimeUnit.MILLISECONDS).atMost(1, SECONDS).until(
+                () -> Collections.frequency(otaStatusCapture, ZigBeeOtaServerStatus.OTA_CANCELLED) == 1);
+    }
+
+    @Test
     public void cancelResetsTransfer() throws Exception {
         ZclOtaUpgradeServer server = startTransfer(mockCluster());
         server.commandReceived(new ImageBlockCommand(0, 123, 987, 42, 500, 50, null, null));

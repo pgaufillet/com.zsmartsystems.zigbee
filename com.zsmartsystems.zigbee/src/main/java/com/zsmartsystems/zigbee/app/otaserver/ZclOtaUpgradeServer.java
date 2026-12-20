@@ -88,10 +88,11 @@ import com.zsmartsystems.zigbee.zcl.field.ByteArray;
  * <li>Client sends <i>Image Block/Page Request</i>
  * <li>Server sends <i>Image Block Response</i>
  * <li>... repeat to end of transfer
- * <li>Client sends <i>Upgrade End Request</i>. Status set to {@link ZigBeeOtaServerStatus#OTA_TRANSFER_COMPLETE}.
+ * <li>Client sends <i>Upgrade End Request</i>. Status set to {@link ZigBeeOtaServerStatus#OTA_TRANSFER_COMPLETE} if the
+ * client reports a successful download, or to {@link ZigBeeOtaServerStatus#OTA_UPGRADE_FAILED} if it doesn't.
  * <li>Server waits for {@link #completeUpgrade()} to be called unless {@link ZclOtaUpgradeServer#autoUpgrade} is true.
- * <li>Server checks the client state. If it is {@link ImageUpgradeStatus.DOWNLOAD_COMPLETE} it sends <i>Upgrade End
- * Response</i>.
+ * <li>Server sends <i>Upgrade End Response</i>. It is sent only once, and only for a file that the client has reported
+ * as successfully downloaded.
  * <li>Client should respond with the default response, but this may not always be implemented as the device may start
  * to run the new firmware. Status set to {@link ZigBeeOtaServerStatus#OTA_UPGRADE_FIRMWARE_RESTARTING}.
  * <li>Server requests the current file version running on the client and checks this against the OTA file version that
@@ -181,6 +182,12 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
      * the transfer some devices will start the transfer from the beginning.
      */
     private boolean autoUpgrade = true;
+
+    /**
+     * Set when the client has reported the successful download of the current firmware, and reset when it is told to
+     * apply it. The client must never be told to apply an image in any other case.
+     */
+    private boolean downloadConfirmed = false;
 
     /**
      * Flag to allow the loading of existing firmware. If set to false, the server will not load a version of the
@@ -307,8 +314,9 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
      * Cancels any upgrade transfers that are in progress and removes the current file. If a transfer is currently in
      * progress, then the listeners are notified.
      */
-    public void cancelUpgrade() {
+    public synchronized void cancelUpgrade() {
         otaFile = null;
+        downloadConfirmed = false;
 
         ZigBeeOtaServerStatus localStatus = status;
         status = ZigBeeOtaServerStatus.OTA_UNINITIALISED;
@@ -371,8 +379,9 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
      *
      * @param otaFile the current firmware version for this node
      */
-    public void setFirmwareWithoutNotify(ZigBeeOtaFile otaFile) {
+    public synchronized void setFirmwareWithoutNotify(ZigBeeOtaFile otaFile) {
         logger.debug("{}: OTA Server file set: {}", cluster.getZigBeeAddress(), otaFile);
+        downloadConfirmed = false;
         updateStatus(ZigBeeOtaServerStatus.OTA_WAITING);
         this.otaFile = otaFile;
     }
@@ -448,9 +457,8 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     }
 
     /**
-     * Instruct the server to complete the upgrade. This is only possible if the client state is
-     * {@link ImageUpgradeStatus#DOWNLOAD_COMPLETE}.
-     * The server will check the client status before sending the upgrade end response command.
+     * Instruct the server to complete the upgrade. This is only possible once the client has reported the successful
+     * download of the current firmware, and the server state is {@link ZigBeeOtaServerStatus#OTA_TRANSFER_COMPLETE}.
      * The caller will be notified through the {@link ZigBeeOtaStatusCallback} of the completion status of this method.
      *
      * @return true if the upgrade is in a state to be completed, otherwise false.
@@ -460,60 +468,32 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     }
 
     /**
-     * Instruct the server to complete the upgrade. This is only possible if the client state is
-     * {@link ImageUpgradeStatus#DOWNLOAD_COMPLETE}.
-     * The server will check the client status before sending the upgrade end response command.
+     * Instruct the server to complete the upgrade. This is only possible once the client has reported the successful
+     * download of the current firmware, and the server state is {@link ZigBeeOtaServerStatus#OTA_TRANSFER_COMPLETE}.
      * The caller will be notified through the {@link ZigBeeOtaStatusCallback} of the completion status of this method.
      *
-     * @param command the received {@link UpgradeEndCommand}
+     * @param command the received {@link UpgradeEndCommand} to respond to, or null
      * @return true if the upgrade is in a state to be completed, otherwise false.
      */
     public boolean completeUpgrade(UpgradeEndCommand command) {
+        final ZigBeeOtaFile upgradeFile;
+        synchronized (this) {
+            if (!downloadConfirmed) {
+                logger.debug("{} OTA Error: The client has not confirmed the download, or has already been upgraded.",
+                        cluster.getZigBeeAddress());
+                return false;
+            }
+            downloadConfirmed = false;
+            upgradeFile = otaFile;
+        }
+
         // TODO: Handle the time?
         new Thread("OtaCompleteUpgrade") {
             @Override
             public void run() {
                 try {
-                    Integer statusValue = (Integer) cluster.getAttribute(ZclOtaUpgradeCluster.ATTR_IMAGEUPGRADESTATUS)
-                            .readValue(0);
-                    ImageUpgradeStatus status;
-                    if (statusValue != null) {
-                        status = ImageUpgradeStatus.getStatus(statusValue);
-                    } else if (command != null && command.getStatus() == ZclStatus.SUCCESS) {
-                        // The client can't provide its status, but it has just reported a verified download
-                        logger.debug("{}: No remote transfer status - using the UpgradeEnd request.",
-                                cluster.getZigBeeAddress());
-                        status = ImageUpgradeStatus.DOWNLOAD_COMPLETE;
-                    } else {
-                        // Failed to get the client status
-                        updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
-                        return;
-                    }
-                    if (status != ImageUpgradeStatus.DOWNLOAD_COMPLETE
-                            && status != ImageUpgradeStatus.WAITING_TO_UPGRADE && status != ImageUpgradeStatus.NORMAL) {
-                        // Client is not in correct state to end upgrade
-                        switch (status) {
-                            case COUNT_DOWN:
-                                updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_WAITING);
-                                break;
-                            case DOWNLOAD_IN_PROGRESS:
-                                updateStatus(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS);
-                                break;
-                            case WAIT_FOR_MORE:
-                                updateStatus(ZigBeeOtaServerStatus.OTA_WAITING);
-                                break;
-                            case UNKNOWN:
-                            default:
-                                logger.debug("{}: Unexpected remote transfer status {} - OTA failed.",
-                                        status, cluster.getZigBeeAddress());
-                                updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
-                                break;
-                        }
-                        return;
-                    }
-
-                    UpgradeEndResponse upgradeEndResponse = new UpgradeEndResponse(otaFile.getManufacturerCode(),
-                            otaFile.getImageType(), otaFile.getFileVersion(), 0, 0);
+                    UpgradeEndResponse upgradeEndResponse = new UpgradeEndResponse(upgradeFile.getManufacturerCode(),
+                            upgradeFile.getImageType(), upgradeFile.getFileVersion(), 0, 0);
                     upgradeEndResponse.setDisableDefaultResponse(true);
 
                     // If we received a UpgradeEndCommand then send the UpgradeEndResponse as a response. Otherwise send
@@ -527,15 +507,19 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
 
                     if (!(response.isSuccess() || response.isTimeout())) {
                         logger.debug("{}: Failed to send UpgradeEnd - OTA failed.", cluster.getZigBeeAddress());
-                        updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+                        updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
                         return;
                     }
-                    updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FIRMWARE_RESTARTING);
+                    updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_FIRMWARE_RESTARTING);
 
                     // Attempt to get the current firmware version. As the device will be restarting, which could take
                     // some time to complete, we retry this a few times.
                     for (int cnt = 0; cnt < CURRENT_FW_VERSION_REQUEST_RETRIES; cnt++) {
                         Thread.sleep(CURRENT_FW_VERSION_REQUEST_DELAY);
+                        if (otaFile != upgradeFile) {
+                            // The upgrade was cancelled, or a new one was requested
+                            return;
+                        }
                         CommandResult currentVersionCommandResult = cluster.sendCommand(
                                 new ReadAttributesCommand(Arrays.asList(ZclOtaUpgradeCluster.ATTR_CURRENTFILEVERSION)))
                                 .get();
@@ -549,7 +533,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                         if (currentVersionResponse instanceof ReadAttributesResponse) {
                             ReadAttributesResponse attributesResponse = (ReadAttributesResponse) currentVersionResponse;
                             logger.debug("{}: OTA file version to be installed={} Received ReadAttributesResponse: {}",
-                                    cluster.getZigBeeAddress(), otaFile.getFileVersion(), attributesResponse);
+                                    cluster.getZigBeeAddress(), upgradeFile.getFileVersion(), attributesResponse);
 
                             if (!attributesResponse.getRecords().isEmpty()) {
                                 if (attributesResponse.getRecords().get(0).getStatus() == ZclStatus.SUCCESS) {
@@ -560,11 +544,11 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                                         continue;
                                     }
 
-                                    if (fileVersion.equals(otaFile.getFileVersion())) {
-                                        updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE);
+                                    if (fileVersion.equals(upgradeFile.getFileVersion())) {
+                                        updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE);
                                         return;
                                     } else {
-                                        updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+                                        updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
                                         return;
                                     }
                                 } else if (attributesResponse.getRecords().get(0)
@@ -572,7 +556,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                                     // since this attribute is optional in the specification, we take a reply with
                                     // UNSUPPORTED_ATTRIBUTE as the case where the device is reachable again after it
                                     // has successfully rebooted
-                                    updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE);
+                                    updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE);
                                     return;
                                 }
                             }
@@ -581,15 +565,28 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
                     logger.debug(
                             "{}: All attempts to reach the device failed after it should have rebooted, taking this as a failure.",
                             cluster.getZigBeeAddress());
-                    updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+                    updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
                 } catch (InterruptedException | ExecutionException e) {
                     logger.debug("{}: Error during OTA completeUpgrade ", cluster.getZigBeeAddress(), e);
-                    updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+                    updateUpgradeStatus(upgradeFile, ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
                 }
             }
         }.start();
 
-        return false;
+        return true;
+    }
+
+    /**
+     * Updates the status once the client has been told to apply a file. The status is left unchanged if the upgrade was
+     * cancelled, or if a new one was requested in the meantime.
+     *
+     * @param upgradeFile the {@link ZigBeeOtaFile} that the client is applying
+     * @param updatedStatus the new {@link ZigBeeOtaServerStatus}
+     */
+    private synchronized void updateUpgradeStatus(ZigBeeOtaFile upgradeFile, ZigBeeOtaServerStatus updatedStatus) {
+        if (otaFile == upgradeFile) {
+            updateStatus(updatedStatus);
+        }
     }
 
     /**
@@ -760,6 +757,8 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         if (status != ZigBeeOtaServerStatus.OTA_WAITING && !restart) {
             logger.debug("{} OTA Error: Invalid server state {} when handling QueryNextImageCommand.",
                     cluster.getZigBeeAddress(), status);
+            // A client that requests the image again may have discarded the one it had downloaded
+            downloadConfirmed = false;
             cluster.sendDefaultResponse(command, ZclStatus.UNKNOWN);
             return true;
         }
@@ -931,32 +930,23 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
 
     /**
      * Handle a received {@link UpgradeEndCommand} command.
-     * If autoUpgrade is set, then we immediately send the {@link UpgradeEndResponse}
+     * If autoUpgrade is set, and the client reports a successful download, then we immediately send the
+     * {@link UpgradeEndResponse}. This tells the client to apply the image, so it must only be sent once, and only for
+     * the image that is being transferred.
      *
      * @param command the received {@link UpgradeEndCommand}
      * @return true if the handler has, or will send a response to this command
      */
-    private boolean handleUpgradeEndCommand(UpgradeEndCommand command) {
-        // Ignore the request if we're not in the correct state
-        if (status != ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS
-                && status != ZigBeeOtaServerStatus.OTA_TRANSFER_COMPLETE) {
+    private synchronized boolean handleUpgradeEndCommand(UpgradeEndCommand command) {
+        boolean success = command.getStatus() == ZclStatus.SUCCESS;
+
+        // Ignore the request if we're not in the correct state, including when the client repeats it. However, a client
+        // may still reject its image while the server waits for the user to complete the upgrade.
+        if (status != ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS && (success || !downloadConfirmed)) {
             logger.debug("{} OTA Error: Invalid server state {} when handling UpgradeEndCommand.",
                     cluster.getZigBeeAddress(), status);
-
-            // Never ask a client to apply an image that it has rejected
-            if (command.getStatus() != ZclStatus.SUCCESS) {
-                cluster.sendDefaultResponse(command, ZclStatus.SUCCESS);
-                return true;
-            }
-
-            UpgradeEndResponse upgradeEndResponse = new UpgradeEndResponse(command.getManufacturerCode(),
-                    command.getImageType(), command.getFileVersion(), 0, 0);
-            try {
-                cluster.sendCommand(upgradeEndResponse).get();
-            } catch (InterruptedException e) {
-            } catch (ExecutionException e) {
-            }
-
+            cluster.sendDefaultResponse(command,
+                    success && otaFile == null ? ZclStatus.NO_IMAGE_AVAILABLE : ZclStatus.SUCCESS);
             return true;
         }
 
@@ -975,18 +965,21 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         percentComplete = 100;
 
         // Handle the status
+        downloadConfirmed = success;
         switch (command.getStatus()) {
-            case INVALID_IMAGE:
-                updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
+            case SUCCESS:
+                updateStatus(ZigBeeOtaServerStatus.OTA_TRANSFER_COMPLETE);
+                if (autoUpgrade) {
+                    // The UpgradeEndResponse is the response to this command, so there is no default response
+                    return completeUpgrade(command);
+                }
                 break;
             case REQUIRE_MORE_IMAGE:
                 updateStatus(ZigBeeOtaServerStatus.OTA_WAITING);
                 break;
             default:
-                updateStatus(ZigBeeOtaServerStatus.OTA_TRANSFER_COMPLETE);
-                if (autoUpgrade) {
-                    completeUpgrade(command);
-                }
+                // The client has rejected the image, or aborted the transfer
+                updateStatus(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
                 break;
         }
 

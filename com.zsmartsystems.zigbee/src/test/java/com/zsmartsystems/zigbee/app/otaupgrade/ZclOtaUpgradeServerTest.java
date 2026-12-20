@@ -10,7 +10,9 @@ package com.zsmartsystems.zigbee.app.otaupgrade;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 
 import java.util.ArrayList;
@@ -18,8 +20,13 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
@@ -271,80 +278,206 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
 
     @Test
     public void completeUpgrade() throws Exception {
-        completeUpgrade(null);
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        ZclOtaUpgradeServer server = startTransfer(cluster);
+        server.setAutoUpgrade(false);
+
+        // The client has not confirmed the download
+        assertFalse(server.completeUpgrade());
+
+        UpgradeEndCommand command = new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42);
+        server.commandReceived(command);
+        assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_COMPLETE, server.getServerStatus());
+        Mockito.verify(cluster).sendDefaultResponse(command, ZclStatus.SUCCESS);
+        Mockito.verify(cluster, never()).sendCommand(ArgumentMatchers.any(UpgradeEndResponse.class));
+
+        // The client is told only once to apply the image
+        assertTrue(server.completeUpgrade());
+        assertFalse(server.completeUpgrade());
+        ArgumentCaptor<UpgradeEndResponse> captor = ArgumentCaptor.forClass(UpgradeEndResponse.class);
+        Mockito.verify(cluster, timeout(1000)).sendCommand(captor.capture());
+        assertEquals(Integer.valueOf(123), captor.getValue().getManufacturerCode());
+        assertEquals(Integer.valueOf(987), captor.getValue().getImageType());
+        assertEquals(Integer.valueOf(42), captor.getValue().getFileVersion());
+
+        await().atMost(5, SECONDS)
+                .until(() -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE);
+        assertFalse(server.completeUpgrade());
+        Mockito.verify(cluster, Mockito.times(1)).sendCommand(ArgumentMatchers.any(UpgradeEndResponse.class));
     }
 
     @Test
-    public void completeUpgradeWithCommand() throws Exception {
-        completeUpgrade(Mockito.mock(UpgradeEndCommand.class));
-    }
+    public void completeUpgradeRequiresConfirmedDownload() throws Exception {
+        UpgradeEndCommand success = new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42);
+        ZclOtaUpgradeCluster cluster = mockCluster();
 
-    private void completeUpgrade(UpgradeEndCommand command) throws Exception {
-        ZclOtaUpgradeCluster cluster = Mockito.mock(ZclOtaUpgradeCluster.class);
+        // A command can't be used to force the upgrade while the transfer is in progress
+        ZclOtaUpgradeServer server = startTransfer(cluster);
+        server.setAutoUpgrade(false);
+        assertFalse(server.completeUpgrade(success));
 
-        // Prepare attribute for upgrade status
-        ZclAttribute attributeImageUpgradeStatus = Mockito.mock(ZclAttribute.class);
-        Mockito.when(attributeImageUpgradeStatus.readValue(ArgumentMatchers.any(Long.class)))
-                .thenReturn(ImageUpgradeStatus.DOWNLOAD_COMPLETE.getId());
-        Mockito.when(cluster.getAttribute(ZclOtaUpgradeCluster.ATTR_IMAGEUPGRADESTATUS))
-                .thenReturn(attributeImageUpgradeStatus);
+        // The client rejects its image after it reported a successful download
+        server.commandReceived(success);
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.INVALID_IMAGE, 123, 987, 42));
+        assertEquals(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED, server.getServerStatus());
+        assertFalse(server.completeUpgrade());
 
-        Future<CommandResult> upgradeEndResponseFuture = mockUpgradeEndResponseCommandFuture();
-        Mockito.when(cluster.sendCommand(ArgumentMatchers.any(UpgradeEndResponse.class)))
-                .thenReturn(upgradeEndResponseFuture);
-        Mockito.when(cluster.sendResponse(ArgumentMatchers.eq(command), ArgumentMatchers.any(UpgradeEndResponse.class)))
-                .thenReturn(upgradeEndResponseFuture);
+        // The client requests the image again after it reported a successful download
+        server = startTransfer(cluster);
+        server.setAutoUpgrade(false);
+        server.commandReceived(success);
+        server.commandReceived(new QueryNextImageCommand(0, 123, 987, 41, 0));
+        assertFalse(server.completeUpgrade());
 
-        Future<CommandResult> readCurrentVersionCommandFuture = mockReadCurrentVersionCommandFuture();
-        Mockito.when(cluster.sendCommand(ArgumentMatchers.any(ReadAttributesCommand.class)))
-                .thenReturn(readCurrentVersionCommandFuture);
+        // Another file was set, or the upgrade was cancelled, after the client reported a successful download
+        server = startTransfer(cluster);
+        server.setAutoUpgrade(false);
+        server.commandReceived(success);
+        server.setFirmware(mockOtaFile(123, 43));
+        assertFalse(server.completeUpgrade());
 
-        // Prepare the otaFile for the server
-        ZigBeeOtaFile otaFile = Mockito.mock(ZigBeeOtaFile.class);
-        Mockito.when(otaFile.getFileVersion()).thenReturn(42);
+        server = startTransfer(cluster);
+        server.setAutoUpgrade(false);
+        server.commandReceived(success);
+        server.cancelUpgrade();
+        assertFalse(server.completeUpgrade());
 
-        ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
-        server.appStartup(cluster);
-        server.setFirmware(otaFile);
-
-        if (command == null) {
-            server.completeUpgrade();
-            Mockito.verify(cluster, timeout(1000)).sendCommand(ArgumentMatchers.any(UpgradeEndResponse.class));
-        } else {
-            server.completeUpgrade(command);
-            Mockito.verify(cluster, timeout(1000)).sendResponse(ArgumentMatchers.eq(command),
-                    ArgumentMatchers.any(UpgradeEndResponse.class));
-        }
+        Thread.sleep(200);
+        verifyNeverApplied(cluster);
     }
 
     @Test
-    public void upgradeEndWithoutClientStatus() throws Exception {
-        ZclOtaUpgradeCluster cluster = mockClusterWithoutClientStatus();
+    public void upgradeEndIsAppliedOnce() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
         ZclOtaUpgradeServer server = startTransfer(cluster);
 
-        // The client reports a successful download, but doesn't support the upgrade status attribute
-        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42));
+        // The client repeats its request before, and after the server has been able to respond. The first requests are
+        // handled at the same time, and wait for each other in the middle of the processing if this is possible.
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        UpgradeEndCommand command = Mockito.spy(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42));
+        Mockito.doAnswer(invocation -> {
+            try {
+                barrier.await(200, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException | BrokenBarrierException e) {
+                // The requests are not handled at the same time
+            }
+            return 123;
+        }).when(command).getManufacturerCode();
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        executor.execute(() -> server.commandReceived(command));
+        executor.execute(() -> server.commandReceived(command));
+        executor.shutdown();
+        assertTrue(executor.awaitTermination(5, SECONDS));
+        await().atMost(5, SECONDS)
+                .until(() -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE);
+        server.commandReceived(command);
 
-        Mockito.verify(cluster, timeout(1000)).sendResponse(ArgumentMatchers.any(UpgradeEndCommand.class),
+        Mockito.verify(cluster, Mockito.times(1)).sendResponse(ArgumentMatchers.any(UpgradeEndCommand.class),
                 ArgumentMatchers.any(UpgradeEndResponse.class));
-    }
-
-    @Test
-    public void upgradeEndAbortedWithoutClientStatus() throws Exception {
-        ZclOtaUpgradeCluster cluster = mockClusterWithoutClientStatus();
-        ZclOtaUpgradeServer server = startTransfer(cluster);
-
-        server.commandReceived(new UpgradeEndCommand(ZclStatus.ABORT, 123, 987, 42));
+        // The first request is answered by the UpgradeEndResponse only
+        Mockito.verify(cluster, Mockito.times(2)).sendDefaultResponse(command, ZclStatus.SUCCESS);
+        Mockito.verify(cluster, never()).getAttribute(ZclOtaUpgradeCluster.ATTR_IMAGEUPGRADESTATUS);
 
         await().atMost(1, SECONDS)
-                .until(() -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED);
-        Mockito.verify(cluster, Mockito.never()).sendResponse(ArgumentMatchers.any(UpgradeEndCommand.class),
-                ArgumentMatchers.any(UpgradeEndResponse.class));
+                .until(() -> otaStatusCapture.contains(ZigBeeOtaServerStatus.OTA_UPGRADE_COMPLETE));
+        assertEquals(1, Collections.frequency(otaStatusCapture, ZigBeeOtaServerStatus.OTA_TRANSFER_COMPLETE));
+        assertEquals(1,
+                Collections.frequency(otaStatusCapture, ZigBeeOtaServerStatus.OTA_UPGRADE_FIRMWARE_RESTARTING));
+    }
+
+    @Test
+    public void upgradeEndWithoutTransferIsNeverApplied() throws Exception {
+        UpgradeEndCommand command = new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42);
+        ZclOtaUpgradeCluster cluster = mockCluster();
+
+        // No file is set
+        ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
+        server.appStartup(cluster);
+        assertTrue(server.commandReceived(command));
+        Mockito.verify(cluster).sendDefaultResponse(command, ZclStatus.NO_IMAGE_AVAILABLE);
+
+        // The file is set, but was not transferred
+        server.setFirmware(mockOtaFile(123, 42));
+        assertTrue(server.commandReceived(command));
+        assertEquals(ZigBeeOtaServerStatus.OTA_WAITING, server.getServerStatus());
+
+        // The transfer is in progress, but the client reports another file
+        server = startTransfer(cluster);
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 41));
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 986, 42));
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 124, 987, 42));
+        assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS, server.getServerStatus());
+
+        // The transfer was cancelled
+        server.cancelUpgrade();
+        server.commandReceived(command);
+
+        Thread.sleep(200);
+        verifyNeverApplied(cluster);
+    }
+
+    @Test
+    public void upgradeEndWithErrorIsNeverApplied() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        for (ZclStatus status : new ZclStatus[] { ZclStatus.ABORT, ZclStatus.INVALID_IMAGE, ZclStatus.FAILURE,
+                ZclStatus.UNKNOWN }) {
+            ZclOtaUpgradeServer server = startTransfer(cluster);
+            UpgradeEndCommand command = new UpgradeEndCommand(status, 123, 987, 42);
+            server.commandReceived(command);
+            assertEquals(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED, server.getServerStatus());
+            Mockito.verify(cluster).sendDefaultResponse(command, ZclStatus.SUCCESS);
+            assertFalse(server.completeUpgrade());
+
+            // It is too late to report a success
+            server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42));
+            assertEquals(ZigBeeOtaServerStatus.OTA_UPGRADE_FAILED, server.getServerStatus());
+        }
+
+        ZclOtaUpgradeServer server = startTransfer(cluster);
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.REQUIRE_MORE_IMAGE, 123, 987, 42));
+        assertEquals(ZigBeeOtaServerStatus.OTA_WAITING, server.getServerStatus());
+        assertFalse(server.completeUpgrade());
+
+        Thread.sleep(200);
+        verifyNeverApplied(cluster);
+    }
+
+    @Test
+    public void completedUpgradeDoesNotAffectNextUpgrade() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        ZclOtaUpgradeServer server = startTransfer(cluster);
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42));
+        await().atMost(1, SECONDS).until(
+                () -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_UPGRADE_FIRMWARE_RESTARTING);
+
+        // Another file is set while the server is waiting for the client to restart
+        server.setFirmware(mockOtaFile(123, 43));
+        await().during(2, SECONDS).atMost(3, SECONDS)
+                .until(() -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_WAITING);
+        Mockito.verify(cluster, never()).sendCommand(ArgumentMatchers.any(ReadAttributesCommand.class));
+    }
+
+    @Test
+    public void cancelledUpgradeIsNotCompleted() throws Exception {
+        ZclOtaUpgradeCluster cluster = mockCluster();
+        ZclOtaUpgradeServer server = startTransfer(cluster);
+
+        // The upgrade is cancelled while the server is reading the new version
+        Future<CommandResult> readCurrentVersionCommandFuture = mockReadCurrentVersionCommandFuture();
+        Mockito.when(cluster.sendCommand(ArgumentMatchers.any(ReadAttributesCommand.class))).thenAnswer(invocation -> {
+            server.cancelUpgrade();
+            return readCurrentVersionCommandFuture;
+        });
+        server.commandReceived(new UpgradeEndCommand(ZclStatus.SUCCESS, 123, 987, 42));
+
+        await().atMost(5, SECONDS).until(() -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_CANCELLED);
+        await().during(500, TimeUnit.MILLISECONDS).atMost(1, SECONDS)
+                .until(() -> server.getServerStatus() == ZigBeeOtaServerStatus.OTA_CANCELLED);
     }
 
     @Test
     public void rejectedImageIsNeverApplied() throws Exception {
-        ZclOtaUpgradeCluster cluster = mockClusterWithoutClientStatus();
+        ZclOtaUpgradeCluster cluster = mockCluster();
         ZclOtaUpgradeServer server = startTransfer(cluster);
 
         UpgradeEndCommand command = new UpgradeEndCommand(ZclStatus.INVALID_IMAGE, 123, 987, 42);
@@ -359,7 +492,7 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
 
     @Test
     public void notifyDoesNotWaitForDefaultResponse() throws Exception {
-        ZclOtaUpgradeCluster cluster = mockClusterWithoutClientStatus();
+        ZclOtaUpgradeCluster cluster = mockCluster();
         startTransfer(cluster);
 
         ArgumentCaptor<ImageNotifyCommand> captor = ArgumentCaptor.forClass(ImageNotifyCommand.class);
@@ -369,7 +502,7 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
 
     @Test
     public void queryNextImageRestartsTransfer() throws Exception {
-        ZclOtaUpgradeCluster cluster = mockClusterWithoutClientStatus();
+        ZclOtaUpgradeCluster cluster = mockCluster();
         ZclOtaUpgradeServer server = startTransfer(cluster);
         await().atMost(1, SECONDS)
                 .until(() -> otaStatusCapture.contains(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS));
@@ -390,34 +523,48 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
         assertEquals(1, Collections.frequency(otaStatusCapture, ZigBeeOtaServerStatus.OTA_STARTED));
     }
 
-    private ZclOtaUpgradeCluster mockClusterWithoutClientStatus() throws Exception {
+    private ZclOtaUpgradeCluster mockCluster() throws Exception {
         ZclOtaUpgradeCluster cluster = Mockito.mock(ZclOtaUpgradeCluster.class);
         Mockito.when(cluster.getNotificationService()).thenReturn(new NotificationService());
+
+        // The client status must not override the status that is reported in the UpgradeEndCommand
         ZclAttribute attribute = Mockito.mock(ZclAttribute.class);
-        Mockito.when(attribute.readValue(ArgumentMatchers.anyLong())).thenReturn(null);
+        Mockito.when(attribute.readValue(ArgumentMatchers.anyLong())).thenReturn(ImageUpgradeStatus.NORMAL.getId());
         Mockito.when(cluster.getAttribute(ZclOtaUpgradeCluster.ATTR_IMAGEUPGRADESTATUS)).thenReturn(attribute);
 
         Future<CommandResult> upgradeEndResponseFuture = mockUpgradeEndResponseCommandFuture();
         Mockito.when(cluster.sendResponse(ArgumentMatchers.any(UpgradeEndCommand.class),
                 ArgumentMatchers.any(UpgradeEndResponse.class))).thenReturn(upgradeEndResponseFuture);
+        Mockito.when(cluster.sendCommand(ArgumentMatchers.any(UpgradeEndResponse.class)))
+                .thenReturn(upgradeEndResponseFuture);
         Future<CommandResult> readCurrentVersionCommandFuture = mockReadCurrentVersionCommandFuture();
         Mockito.when(cluster.sendCommand(ArgumentMatchers.any(ReadAttributesCommand.class)))
                 .thenReturn(readCurrentVersionCommandFuture);
         return cluster;
     }
 
+    private void verifyNeverApplied(ZclOtaUpgradeCluster cluster) {
+        Mockito.verify(cluster, never()).sendCommand(ArgumentMatchers.any(UpgradeEndResponse.class));
+        Mockito.verify(cluster, never()).sendResponse(ArgumentMatchers.any(UpgradeEndCommand.class),
+                ArgumentMatchers.any(UpgradeEndResponse.class));
+    }
+
+    private ZigBeeOtaFile mockOtaFile(int manufacturerCode, int fileVersion) {
+        ZigBeeOtaFile otaFile = Mockito.mock(ZigBeeOtaFile.class);
+        Mockito.when(otaFile.getManufacturerCode()).thenReturn(manufacturerCode);
+        Mockito.when(otaFile.getImageType()).thenReturn(987);
+        Mockito.when(otaFile.getFileVersion()).thenReturn(fileVersion);
+        Mockito.when(otaFile.getImageSize()).thenReturn(1000);
+        return otaFile;
+    }
+
     private ZclOtaUpgradeServer startTransfer(ZclOtaUpgradeCluster cluster) {
         otaStatusCapture = Collections.synchronizedList(new ArrayList<ZigBeeOtaServerStatus>());
-        ZigBeeOtaFile otaFile = Mockito.mock(ZigBeeOtaFile.class);
-        Mockito.when(otaFile.getManufacturerCode()).thenReturn(123);
-        Mockito.when(otaFile.getImageType()).thenReturn(987);
-        Mockito.when(otaFile.getFileVersion()).thenReturn(42);
-        Mockito.when(otaFile.getImageSize()).thenReturn(1000);
 
         ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
         server.appStartup(cluster);
         server.addListener(this);
-        server.setFirmware(otaFile);
+        server.setFirmware(mockOtaFile(123, 42));
         server.commandReceived(new QueryNextImageCommand(0, 123, 987, 41, 0));
         assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS, server.getServerStatus());
         return server;

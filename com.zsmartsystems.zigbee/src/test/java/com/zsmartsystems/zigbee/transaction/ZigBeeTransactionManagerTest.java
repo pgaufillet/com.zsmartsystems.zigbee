@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -457,6 +458,85 @@ public class ZigBeeTransactionManagerTest {
         // Free a slot - the held back transaction should now be sent
         transactionManager.receiveCommandState(1, ZigBeeTransportProgressState.TX_ACK);
         Mockito.verify(networkManager, Mockito.timeout(TIMEOUT).times(1)).sendCommand(command3);
+
+        transactionManager.shutdown();
+    }
+
+    @Test
+    public void queueIsNotLostWhenDelayExpiresWhilePolling() throws Exception {
+        // The queue releases nothing when it is polled, but its delay has already expired when the polling is done
+        ZigBeeNetworkManager networkManager = Mockito.mock(ZigBeeNetworkManager.class);
+        Mockito.when(networkManager.getNotificationService()).thenReturn(new NotificationService());
+        ZigBeeTransactionManager transactionManager = new ZigBeeTransactionManager(networkManager);
+        addNonSleepyNode(networkManager, 111, "1111111111111111");
+
+        IeeeAddress ieeeAddress = new IeeeAddress("1111111111111111");
+        Map<IeeeAddress, ZigBeeTransactionQueue> nodeQueue = TestUtilities.getField(ZigBeeTransactionManager.class,
+                transactionManager, "nodeQueue");
+        nodeQueue.put(ieeeAddress, new ZigBeeTransactionQueue("Test", ieeeAddress) {
+            private boolean expired = false;
+
+            @Override
+            protected long getNextReleaseTime() {
+                return expired ? 0 : 1;
+            }
+
+            @Override
+            protected ZigBeeTransaction getTransaction() {
+                if (!expired) {
+                    expired = true;
+                    return null;
+                }
+                return super.getTransaction();
+            }
+        });
+
+        ZigBeeCommand command = getCommand(111);
+        Mockito.when(command.getTransactionId()).thenReturn(1);
+        transactionManager.sendTransaction(command, Mockito.mock(ZigBeeTransactionMatcher.class));
+        Mockito.verify(networkManager, Mockito.timeout(TIMEOUT).times(1)).sendCommand(command);
+
+        transactionManager.shutdown();
+    }
+
+    @Test
+    public void delayedQueueIsNotLostBehindBlockedQueue() {
+        // The first queue waits for its outstanding transaction to complete, and the second one for its delay to expire
+        List<Long> delays = Collections.synchronizedList(new ArrayList<>());
+        ZigBeeNetworkManager networkManager = Mockito.mock(ZigBeeNetworkManager.class);
+        Mockito.when(networkManager.getNotificationService()).thenReturn(new NotificationService());
+        ZigBeeTransactionManager transactionManager = new ZigBeeTransactionManager(networkManager) {
+            @Override
+            protected ScheduledFuture<?> scheduleTask(Runnable runnableTask, long delay) {
+                delays.add(delay);
+                return super.scheduleTask(runnableTask, delay);
+            }
+        };
+        addNonSleepyNode(networkManager, 111, "1111111111111111");
+        addNonSleepyNode(networkManager, 222, "2222222222222222");
+        ZigBeeTransactionMatcher responseMatcher = Mockito.mock(ZigBeeTransactionMatcher.class);
+
+        ZigBeeCommand[] commands = new ZigBeeCommand[4];
+        for (int cnt = 0; cnt < commands.length; cnt++) {
+            commands[cnt] = getCommand(cnt < 2 ? 111 : 222);
+            Mockito.when(commands[cnt].getTransactionId()).thenReturn(cnt);
+        }
+
+        transactionManager.setDefaultProfile(new ZigBeeTransactionProfile(0, 1, 0));
+        transactionManager.sendTransaction(commands[0], responseMatcher);
+        transactionManager.sendTransaction(commands[1], responseMatcher);
+        Mockito.verify(networkManager, Mockito.times(1)).sendCommand(commands[0]);
+        Mockito.verify(networkManager, Mockito.never()).sendCommand(commands[1]);
+
+        // A queue that is only waiting for a transaction to complete must not be polled
+        assertTrue(delays.stream().allMatch(delay -> delay > 1000));
+
+        transactionManager.setDefaultProfile(new ZigBeeTransactionProfile(0, 2, 200));
+        transactionManager.sendTransaction(commands[2], responseMatcher);
+        transactionManager.sendTransaction(commands[3], responseMatcher);
+        Mockito.verify(networkManager, Mockito.times(1)).sendCommand(commands[2]);
+        Mockito.verify(networkManager, Mockito.timeout(TIMEOUT).times(1)).sendCommand(commands[3]);
+        Mockito.verify(networkManager, Mockito.never()).sendCommand(commands[1]);
 
         transactionManager.shutdown();
     }

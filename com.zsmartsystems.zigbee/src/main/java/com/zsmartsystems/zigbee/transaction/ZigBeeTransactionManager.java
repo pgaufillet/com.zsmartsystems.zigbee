@@ -657,6 +657,9 @@ public class ZigBeeTransactionManager implements ZigBeeNetworkNodeListener {
 
             List<ZigBeeTransactionQueue> sleepyOrDelayedQueues = new ArrayList<>();
 
+            // The time to wait before the first of the delayed queues can release a transaction
+            long timeout;
+
             boolean sendDone;
             do {
                 // Exit unless we send at least one transaction
@@ -664,6 +667,7 @@ public class ZigBeeTransactionManager implements ZigBeeNetworkNodeListener {
 
                 // ensure we start with a clean list for this iteration
                 sleepyOrDelayedQueues.clear();
+                timeout = Long.MAX_VALUE;
 
                 while (!outstandingQueues.isEmpty()) {
                     // Check if we've reached the maximum number of commands we can send.
@@ -676,6 +680,13 @@ public class ZigBeeTransactionManager implements ZigBeeNetworkNodeListener {
                     ZigBeeTransactionQueue queue = outstandingQueues.poll();
                     if (queue == null) {
                         continue;
+                    }
+
+                    // The delay must be read before polling the queue, as it may expire in the meantime. A queue that has
+                    // no delay, and doesn't release any transaction, is waiting for another transaction to complete.
+                    long nextTime = queue.getNextReleaseTime();
+                    if (nextTime > 0 && nextTime < timeout) {
+                        timeout = nextTime;
                     }
 
                     // If this is a sleepy queue, and we've exceeded the sleepy transmissions, then ignore the queue
@@ -707,19 +718,8 @@ public class ZigBeeTransactionManager implements ZigBeeNetworkNodeListener {
             } while (!sendDone);
 
             // only start a request timer if there is actual outstanding work
-            if (!outstandingQueues.isEmpty()) {
-                // Loop through all outstanding queues and find the next release time
-                long timeout = Long.MAX_VALUE;
-                for (ZigBeeTransactionQueue queue : sleepyOrDelayedQueues) {
-                    long nextTime = queue.getNextReleaseTime();
-                    if (nextTime < timeout) {
-                        timeout = nextTime;
-                    }
-                }
-
-                if (timeout != Long.MAX_VALUE && timeout > 0) {
-                    startRequeueTimer(timeout);
-                }
+            if (!outstandingQueues.isEmpty() && timeout != Long.MAX_VALUE) {
+                startRequeueTimer(timeout);
             }
         }
     }

@@ -158,23 +158,10 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     private Integer queryJitter;
 
     /**
-     * Default length of the OTA image data in each block
-     */
-    private static final int DATA_SIZE = 60;
-
-    /**
-     * Legrand devices request blocks of up to 64 bytes, and reject the image if a block is shorter than requested. They
-     * may also stop requesting blocks for up to half an hour before they resume the transfer.
-     */
-    private static final int LEGRAND_MANUFACTURER_CODE = 0x1021;
-    private static final int LEGRAND_DATA_SIZE = 64;
-    private static final long LEGRAND_TRANSFER_TIMEOUT_PERIOD = 1800000;
-
-    /**
      * A value that indicates the length of the OTA image data included in the (Image Block Response)
-     * command payload sent from the server to client. If null, the default value for the manufacturer is used.
+     * command payload sent from the server to client. Default value is 0xff.
      */
-    private Integer dataSize = null;
+    private Integer dataSize = 60;
 
     /**
      * The {@link ZclCluster} to which this server process belongs
@@ -234,9 +221,9 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
     private static final long TRANSFER_TIMEOUT_PERIOD = 300000;
 
     /**
-     * Transfer timeout period in milliseconds. If null, the default value for the manufacturer is used.
+     * Transfer timeout period in milliseconds
      */
-    private Long transferTimeoutPeriod = null;
+    private long transferTimeoutPeriod = TRANSFER_TIMEOUT_PERIOD;
 
     /**
      * The amount of retries to get the current firmware version
@@ -432,8 +419,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
      * Sets the data size used in sending data to the client. Allowable range is 0 to 255.
      * <p>
      * A value that indicates the length of the OTA image data included in the (Image Block Response)
-     * command payload sent from the server to client. If this is not set, then a default value that is suitable for the
-     * manufacturer of the firmware is used.
+     * command payload sent from the server to client.
      *
      * @param dataSize the size of each data packet (0 to 255)
      */
@@ -466,8 +452,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
 
     /**
      * Sets the transfer timeout period. Once a transfer is started, the server expects to receive an image block or
-     * page request within the timer period. If this does not occur, the transfer will be aborted. If this is not set,
-     * then a default value that is suitable for the manufacturer of the firmware is used.
+     * page request within the timer period. If this does not occur, the transfer will be aborted.
      *
      * @param transferTimeoutPeriod the timeout period in milliseconds
      */
@@ -643,24 +628,6 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         }
     }
 
-    private boolean isLegrandFirmware() {
-        return otaFile != null && otaFile.getManufacturerCode() == LEGRAND_MANUFACTURER_CODE;
-    }
-
-    private int getDataSize() {
-        if (dataSize != null) {
-            return dataSize;
-        }
-        return isLegrandFirmware() ? LEGRAND_DATA_SIZE : DATA_SIZE;
-    }
-
-    private long getTransferTimeoutPeriod() {
-        if (transferTimeoutPeriod != null) {
-            return transferTimeoutPeriod;
-        }
-        return isLegrandFirmware() ? LEGRAND_TRANSFER_TIMEOUT_PERIOD : TRANSFER_TIMEOUT_PERIOD;
-    }
-
     /**
      * Sends an image block to the client
      *
@@ -670,7 +637,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
      * @return the number of bytes sent
      */
     private int sendImageBlock(ZclOtaUpgradeCommand command, int fileOffset, int maximumDataSize) {
-        ByteArray imageData = otaFile.getImageData(fileOffset, Math.min(getDataSize(), maximumDataSize));
+        ByteArray imageData = otaFile.getImageData(fileOffset, Math.min(dataSize, maximumDataSize));
         logger.debug("{} OTA Data: Sending {} bytes at offset {}", cluster.getZigBeeAddress(), imageData.size(),
                 fileOffset);
 
@@ -1032,7 +999,7 @@ public class ZclOtaUpgradeServer implements ZigBeeApplication, ZclCommandListene
         stopTransferTimer();
 
         // Create the timer task
-        timerTask = timer.schedule(new OtaTransferTimer(), getTransferTimeoutPeriod(), TimeUnit.MILLISECONDS);
+        timerTask = timer.schedule(new OtaTransferTimer(), transferTimeoutPeriod, TimeUnit.MILLISECONDS);
     }
 
     /**

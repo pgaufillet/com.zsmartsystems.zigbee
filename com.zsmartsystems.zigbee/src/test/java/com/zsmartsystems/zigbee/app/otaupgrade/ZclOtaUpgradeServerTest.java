@@ -595,40 +595,51 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
     }
 
     @Test
-    public void defaultSettingsDependOnManufacturer() throws Exception {
+    public void transferSettings() throws Exception {
+        // The default settings are the same for all manufacturers
+        for (int manufacturerCode : new int[] { 123, 0x1021 }) {
+            ZclOtaUpgradeCluster cluster = mockCluster();
+            ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
+            startTransfer(server, cluster, manufacturerCode);
+            assertEquals(60, requestBlock(server, cluster, manufacturerCode, 64));
+            assertEquals(50, requestBlock(server, cluster, manufacturerCode, 50));
+            assertEquals(300, getTransferTimer(server).getDelay(SECONDS), 5);
+        }
+
+        // The settings can be changed before the server is started
+        ZclOtaUpgradeCluster cluster = mockCluster();
         ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
-
-        // Legrand devices request blocks of 62, then 64 bytes, and don't accept shorter blocks
-        assertEquals(62, transferBlock(server, 0x1021, 62));
+        server.setDataSize(64);
+        server.setTransferTimeoutPeriod(1800000);
+        startTransfer(server, cluster, 123);
         assertEquals(1800, getTransferTimer(server).getDelay(SECONDS), 5);
-        assertEquals(64, transferBlock(server, 0x1021, 64));
+        assertEquals(62, requestBlock(server, cluster, 123, 62));
+        assertEquals(64, requestBlock(server, cluster, 123, 255));
         assertEquals(1800, getTransferTimer(server).getDelay(SECONDS), 5);
-        assertEquals(64, transferBlock(server, 0x1021, 255));
 
-        // The server must not use the Legrand settings for another manufacturer
-        assertEquals(60, transferBlock(server, 123, 64));
-        assertEquals(300, getTransferTimer(server).getDelay(SECONDS), 5);
-        assertEquals(50, transferBlock(server, 123, 50));
-
-        // The user can override the default settings
+        // During a transfer, they are used from the next block
         server.setDataSize(40);
         server.setTransferTimeoutPeriod(1000000);
-        for (int manufacturerCode : new int[] { 123, 0x1021 }) {
-            assertEquals(40, transferBlock(server, manufacturerCode, 64));
-            assertEquals(1000, getTransferTimer(server).getDelay(SECONDS), 5);
-        }
+        assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS, server.getServerStatus());
+        assertEquals(1800, getTransferTimer(server).getDelay(SECONDS), 5);
+        assertEquals(40, requestBlock(server, cluster, 123, 64));
+        assertEquals(1000, getTransferTimer(server).getDelay(SECONDS), 5);
     }
 
-    private int transferBlock(ZclOtaUpgradeServer server, int manufacturerCode, int maximumDataSize) throws Exception {
-        ZclOtaUpgradeCluster cluster = mockCluster();
+    private void startTransfer(ZclOtaUpgradeServer server, ZclOtaUpgradeCluster cluster, int manufacturerCode) {
         server.appStartup(cluster);
         server.setFirmware(mockOtaFile(manufacturerCode, 42));
         server.commandReceived(new QueryNextImageCommand(0, manufacturerCode, 987, 41, 0));
-        server.commandReceived(
-                new ImageBlockCommand(0, manufacturerCode, 987, 42, 0, maximumDataSize, null, null));
+        assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS, server.getServerStatus());
+    }
+
+    private int requestBlock(ZclOtaUpgradeServer server, ZclOtaUpgradeCluster cluster, int manufacturerCode,
+            int maximumDataSize) {
+        ImageBlockCommand command = new ImageBlockCommand(0, manufacturerCode, 987, 42, 0, maximumDataSize, null, null);
+        server.commandReceived(command);
 
         ArgumentCaptor<ImageBlockResponse> captor = ArgumentCaptor.forClass(ImageBlockResponse.class);
-        Mockito.verify(cluster).sendResponse(ArgumentMatchers.any(ImageBlockCommand.class), captor.capture());
+        Mockito.verify(cluster).sendResponse(ArgumentMatchers.same(command), captor.capture());
         return captor.getValue().getImageData().size();
     }
 
@@ -710,11 +721,8 @@ public class ZclOtaUpgradeServerTest implements ZigBeeOtaStatusCallback {
         otaStatusCapture = Collections.synchronizedList(new ArrayList<ZigBeeOtaServerStatus>());
 
         ZclOtaUpgradeServer server = new ZclOtaUpgradeServer();
-        server.appStartup(cluster);
         server.addListener(this);
-        server.setFirmware(mockOtaFile(123, 42));
-        server.commandReceived(new QueryNextImageCommand(0, 123, 987, 41, 0));
-        assertEquals(ZigBeeOtaServerStatus.OTA_TRANSFER_IN_PROGRESS, server.getServerStatus());
+        startTransfer(server, cluster, 123);
         return server;
     }
 
